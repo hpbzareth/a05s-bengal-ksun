@@ -318,15 +318,17 @@ jobs:
           file out/arch/arm64/boot/Image
           cat out/include/generated/utsrelease.h
           ls -la out/drivers/kernelsu/
-          test -f out/drivers/kernelsu/kernelsu.o
+          test -f out/drivers/kernelsu/built-in.a
+          test -f out/drivers/kernelsu/core/init.o
+          grep -m 10 -E '\bksu_' out/System.map
           grep -E '\bsec_reserved_mem\b' out/System.map
-          grep -E '__ksymtab_sec_reserved_mem' out/System.map
+          grep -E '__(ksymtab|kstrtab|crc)_sec_reserved_mem' out/System.map
 
       - name: Package AnyKernel3 ZIP and Raw Image
         run: |
           set -euo pipefail
           git clone --depth=1 https://github.com/KernelSU-Next/AnyKernel3.git AnyKernel3
-          rm -rf AnyKernel3/.git AnyKernel3/README.md AnyKernel3/modules/* AnyKernel3/ramdisk/*
+          rm -rf AnyKernel3/.git AnyKernel3/README.md
 
           cp kernel/out/arch/arm64/boot/Image AnyKernel3/Image
           sed -i 's/^kernel\.string=.*/kernel.string=Galaxy A05s OneUI 6 (A14) - KSUN v3.4.2 (UAPI 5) + Permissive/' AnyKernel3/anykernel.sh
