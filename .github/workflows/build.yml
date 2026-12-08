@@ -1,0 +1,272 @@
+name: Build Galaxy A05s Android 14 Kernel (KSUN v3.4.2 UAPI 5 + SELinux Permissive)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "Kernel source repository"
+        required: true
+        default: "galaxy-a05s/android_kernel_samsung_bengal-5.15"
+        type: string
+      kernel_branch:
+        description: "Kernel source branch"
+        required: true
+        default: "android-13"
+        type: string
+      defconfig:
+        description: "Kernel defconfig"
+        required: true
+        default: "gki_defconfig"
+        type: string
+      lto_mode:
+        description: "Clang LTO mode (thin recommended on 16GB runner)"
+        required: true
+        default: "thin"
+        type: choice
+        options:
+          - thin
+          - full
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Free Disk Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl file flex git kmod \
+            libelf-dev libncurses-dev libssl-dev lld lz4 python3 \
+            rsync tar unzip xz-utils zip zstd pahole
+
+      - name: Checkout Kernel Source (shallow)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.kernel_repo }}
+          ref: ${{ inputs.kernel_branch }}
+          path: kernel
+          fetch-depth: 1
+
+      - name: Download Official AOSP Clang r450784e (14.0.7)
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/clang"
+          curl -LSs "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-14.0.0_r40/clang-r450784e.tar.gz" \
+            | tar -xz -C "$GITHUB_WORKSPACE/clang"
+          "$GITHUB_WORKSPACE/clang/bin/clang" --version
+
+      - name: Integrate KernelSU-Next v3.4.2 & Verify UAPI = 5
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/v3.4.2/kernel/setup.sh" | bash -s v3.4.2
+
+          test -d KernelSU-Next/.git
+          git -C KernelSU-Next fetch --tags --force
+          git -C KernelSU-Next checkout -f v3.4.2
+
+          TAG="$(git -C KernelSU-Next describe --tags --exact-match)"
+          echo "KernelSU-Next tag: $TAG"
+          test "$TAG" = "v3.4.2"
+
+          COMMIT_COUNT="$(git -C KernelSU-Next rev-list --count HEAD)"
+          echo "KernelSU-Next commit count: $COMMIT_COUNT (KSU_VERSION=$((30000 + COMMIT_COUNT)))"
+          if [ "$COMMIT_COUNT" -lt 3000 ]; then
+            echo "FATAL: KernelSU-Next git history is shallow ($COMMIT_COUNT < 3000)!"
+            exit 1
+          fi
+
+          UAPI_FILE="KernelSU-Next/uapi/supercall.h"
+          test -f "$UAPI_FILE"
+          grep -n "KERNEL_SU_UAPI_VERSION" "$UAPI_FILE"
+          grep -Eq 'KERNEL_SU_UAPI_VERSION\s*=\s*5\s*;' "$UAPI_FILE" || {
+            echo "FATAL: KERNEL_SU_UAPI_VERSION is not 5!"
+            exit 1
+          }
+          echo "Verified KERNEL_SU_UAPI_VERSION = 5"
+
+      - name: Patch SELinux Always Permissive (KMI-safe)
+        working-directory: kernel
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+
+          def replace_exact(path_str, old, new, label):
+              p = pathlib.Path(path_str)
+              if not p.exists():
+                  print(f"FATAL: Missing file {path_str}")
+                  sys.exit(1)
+              txt = p.read_text()
+              if old not in txt:
+                  print(f"FATAL: Expected snippet not found for {label} in {path_str}")
+                  sys.exit(1)
+              p.write_text(txt.replace(old, new, 1))
+              print(f"[OK] {label} in {path_str}")
+
+          # 1) security/selinux/include/security.h (#ifdef CONFIG_SECURITY_SELINUX_DEVELOP)
+          replace_exact(
+              "security/selinux/include/security.h",
+              "static inline bool enforcing_enabled(struct selinux_state *state)\n{\n\treturn READ_ONCE(state->enforcing);\n}\n\nstatic inline void enforcing_set(struct selinux_state *state, bool value)\n{\n\tWRITE_ONCE(state->enforcing, value);\n}",
+              "static inline bool enforcing_enabled(struct selinux_state *state)\n{\n\treturn false;\n}\n\nstatic inline void enforcing_set(struct selinux_state *state, bool value)\n{\n\tWRITE_ONCE(state->enforcing, false);\n}",
+              "enforcing_enabled() -> false & enforcing_set() -> false",
+          )
+
+          # 2) security/selinux/selinuxfs.c (sel_write_enforce)
+          replace_exact(
+              "security/selinux/selinuxfs.c",
+              "\tnew_value = !!new_value;",
+              "\tnew_value = 0;",
+              "sel_write_enforce() -> new_value = 0",
+          )
+
+          # 3) security/selinux/hooks.c (enforcing_setup)
+          replace_exact(
+              "security/selinux/hooks.c",
+              "\t\tselinux_enforcing_boot = enforcing ? 1 : 0;",
+              "\t\tselinux_enforcing_boot = 0;",
+              "enforcing_setup() -> selinux_enforcing_boot = 0",
+          )
+
+          # 4) KernelSU-Next/kernel/selinux/selinux.c (setenforce)
+          replace_exact(
+              "KernelSU-Next/kernel/selinux/selinux.c",
+              "void setenforce(bool enforce)\n{\n#ifdef CONFIG_SECURITY_SELINUX_DEVELOP\n    selinux_state.enforcing = enforce;\n#endif\n}",
+              "void setenforce(bool enforce)\n{\n#ifdef CONFIG_SECURITY_SELINUX_DEVELOP\n    selinux_state.enforcing = false;\n#endif\n}",
+              "KSU setenforce() -> false",
+          )
+          PY
+          git diff security/selinux/
+          git -C KernelSU-Next diff kernel/selinux/selinux.c
+
+      - name: Configure Defconfig
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+
+          touch .scmversion
+
+          MAKE_ARGS=(
+            O=out
+            ARCH=arm64
+            LLVM=1
+            LLVM_IAS=1
+            CC=clang
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            CROSS_COMPILE=aarch64-linux-gnu-
+            KCFLAGS="-D__ANDROID_COMMON_KERNEL__"
+          )
+
+          make "${MAKE_ARGS[@]}" "${{ inputs.defconfig }}"
+
+          CFG="scripts/config --file out/.config"
+          $CFG --enable CONFIG_KSU
+          $CFG --enable CONFIG_KPROBES
+          $CFG --enable CONFIG_HAVE_KPROBES
+          $CFG --enable CONFIG_KPROBE_EVENTS
+          $CFG --enable CONFIG_OVERLAY_FS
+          $CFG --enable CONFIG_SECURITY_SELINUX
+          $CFG --enable CONFIG_SECURITY_SELINUX_DEVELOP
+          $CFG --disable CONFIG_SECURITY_SELINUX_DISABLE
+          $CFG --disable CONFIG_LOCALVERSION_AUTO
+          $CFG --disable CONFIG_WERROR
+          $CFG --set-str CONFIG_LOCALVERSION "-android13-8-ksun"
+
+          if [ "${{ inputs.lto_mode }}" = "thin" ]; then
+            $CFG --disable CONFIG_LTO_CLANG_FULL
+            $CFG --enable CONFIG_LTO_CLANG_THIN
+          fi
+
+          make "${MAKE_ARGS[@]}" olddefconfig
+
+          echo "===== VERIFY FINAL .config ====="
+          grep -E '^(CONFIG_KSU|CONFIG_KPROBES|CONFIG_HAVE_KPROBES|CONFIG_KPROBE_EVENTS|CONFIG_OVERLAY_FS|CONFIG_EXT4_FS|CONFIG_SECURITY_SELINUX|CONFIG_SECURITY_SELINUX_DEVELOP|CONFIG_SECURITY_SELINUX_DISABLE|CONFIG_LOCALVERSION|CONFIG_LTO_CLANG_THIN|CONFIG_LTO_CLANG_FULL|CONFIG_CFI_CLANG)=' out/.config || true
+
+          for opt in CONFIG_KSU=y CONFIG_KPROBES=y CONFIG_SECURITY_SELINUX_DEVELOP=y CONFIG_EXT4_FS=y CONFIG_OVERLAY_FS=y; do
+            grep -qx "$opt" out/.config || { echo "FATAL: Missing $opt in out/.config"; exit 1; }
+          done
+
+      - name: Compile Uncompressed Kernel Image
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          export ARCH=arm64
+          export KBUILD_BUILD_USER="a05s"
+          export KBUILD_BUILD_HOST="github-actions"
+
+          make -j"$(nproc)" \
+            O=out \
+            ARCH=arm64 \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            CC=clang \
+            LD=ld.lld \
+            AR=llvm-ar \
+            NM=llvm-nm \
+            OBJCOPY=llvm-objcopy \
+            OBJDUMP=llvm-objdump \
+            STRIP=llvm-strip \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            KCFLAGS="-D__ANDROID_COMMON_KERNEL__" \
+            LOCALVERSION="" \
+            Image
+
+          test -f out/arch/arm64/boot/Image
+          ls -lh out/arch/arm64/boot/Image
+          file out/arch/arm64/boot/Image
+          cat out/include/generated/utsrelease.h
+          ls -la out/drivers/kernelsu/
+          test -f out/drivers/kernelsu/kernelsu.o
+
+      - name: Package AnyKernel3 ZIP and Raw Image
+        run: |
+          set -euo pipefail
+          git clone --depth=1 https://github.com/KernelSU-Next/AnyKernel3.git AnyKernel3
+          rm -rf AnyKernel3/.git AnyKernel3/README.md AnyKernel3/modules/* AnyKernel3/ramdisk/*
+
+          cp kernel/out/arch/arm64/boot/Image AnyKernel3/Image
+          sed -i 's/^kernel\.string=.*/kernel.string=Galaxy A05s A14 - KSUN v3.4.2 (UAPI 5) + Permissive/' AnyKernel3/anykernel.sh
+          cat AnyKernel3/anykernel.sh
+
+          mkdir -p dist
+          cp kernel/out/arch/arm64/boot/Image dist/Image
+          cp kernel/out/.config dist/kernel.config
+          (cd AnyKernel3 && zip -r9 "../dist/A05s-A14-5.15.123-KSUN-v3.4.2-UAPI5-Permissive.zip" .)
+          ls -lh dist/
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: a05s-a14-5.15.123-ksun-v3.4.2-uapi5-permissive
+          path: dist/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: "A05s Android 14 - 5.15.123 - KSUN v3.4.2 (UAPI 5) + Permissive"
+          body: |
+            - **Target:** Samsung Galaxy A05s (`SM-A057F`/`G`/`M`) — Android 14 (One UI 6 / GKI `5.15.123-android13-8`)
+            - **Source:** `${{ inputs.kernel_repo }}` (`${{ inputs.kernel_branch }}`)
+            - **KernelSU-Next:** `v3.4.2` (`KSU_VERSION=33355`, `UAPI=5`)
+            - **SELinux:** Always `Permissive` (KMI-safe)
+            - **Files:** `A05s-A14-5.15.123-KSUN-v3.4.2-UAPI5-Permissive.zip` (AnyKernel3), raw `Image` (uncompressed ARM64), `kernel.config`
+          files: dist/*
